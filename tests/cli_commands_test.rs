@@ -97,21 +97,27 @@ impl Env {
     /// Run `cargo build --lib` for `project` through the kache rustc wrapper,
     /// wired to this env's isolated cache/config/HOME. Returns the build output.
     fn wrapper_build(&self, project: &Path, target_dir: &Path) -> std::process::Output {
-        hermetic_command(
+        self.wrapper_build_command(project, target_dir)
+            .output()
+            .expect("run cargo build with kache wrapper")
+    }
+
+    fn wrapper_build_command(&self, project: &Path, target_dir: &Path) -> std::process::Command {
+        let mut command = hermetic_command(
             env!("CARGO"),
             &self.cache,
             Some(&self.cache.join("config.toml")),
-        )
-        .args(["build", "--lib"])
-        .current_dir(project)
-        .env("RUSTC_WRAPPER", KACHE_BIN)
-        .env("KACHE_LOG", "off")
-        .env("HOME", &self.home)
-        .env("KACHE_DAEMON_IDLE_TIMEOUT", DAEMON_IDLE_BACKSTOP_SECS)
-        .env("CARGO_TARGET_DIR", target_dir)
-        .env("CARGO_INCREMENTAL", "0")
-        .output()
-        .expect("run cargo build with kache wrapper")
+        );
+        command
+            .args(["build", "--lib"])
+            .current_dir(project)
+            .env("RUSTC_WRAPPER", KACHE_BIN)
+            .env("KACHE_LOG", "off")
+            .env("HOME", &self.home)
+            .env("KACHE_DAEMON_IDLE_TIMEOUT", DAEMON_IDLE_BACKSTOP_SECS)
+            .env("CARGO_TARGET_DIR", target_dir)
+            .env("CARGO_INCREMENTAL", "0");
+        command
     }
 }
 
@@ -2186,6 +2192,41 @@ fn tracked_clean_previews_and_removes_only_the_remembered_target() {
     assert!(after.status.success());
     let after: serde_json::Value = serde_json::from_slice(&after.stdout).unwrap();
     assert_eq!(after["targets"].as_array().unwrap().len(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn tracked_clean_sees_a_target_built_through_a_workspace_wrapper() {
+    let e = env();
+    let project = scaffold_lib("chaintracked", "pub fn value() -> u8 { 1 }\n");
+    let external = TempDir::new().unwrap();
+    let target = external.path().join("cargo-output");
+    let workspace_wrapper = external.path().join("workspace-wrapper");
+    kache_fs::testutil::write_executable(&workspace_wrapper, "#!/bin/sh\nexec \"$@\"\n");
+    let build = e
+        .wrapper_build_command(project.path(), &target)
+        .env("RUSTC_WORKSPACE_WRAPPER", &workspace_wrapper)
+        .output()
+        .expect("run cargo build with kache and a workspace wrapper");
+    assert!(
+        build.status.success(),
+        "wrapper build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(target.is_dir());
+
+    let elsewhere = TempDir::new().unwrap();
+    let preview = e
+        .cmd()
+        .current_dir(elsewhere.path())
+        .args(["--json", "clean", "--tracked", "--stale", "0h"])
+        .output()
+        .expect("preview tracked clean");
+    assert!(preview.status.success());
+    let preview: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    let targets = preview["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 1, "{preview}");
+    assert_eq!(targets[0]["path"], target.display().to_string());
 }
 
 #[test]

@@ -1383,6 +1383,7 @@ fn run_workspace_wrapper_chain_for(
         run_compiler_directly_for(config, args, preserve_incremental, env)?
     };
     if exit == 0 {
+        wrapper::remember_workspace_wrapper_target_root(config, &parsed);
         wrapper::complete_current_extra_inputs_after_success(
             config,
             &parsed,

@@ -4655,17 +4655,7 @@ fn run_parsed_rustc(
     }
     if args.is_primary
         && let Some(target_dir) = args.target_dir()
-        && let Some(workspace_root) = workspace_root.as_deref()
-        && owns_its_target(
-            workspace_root,
-            crate::build_script_inputs::cargo_home(&|name| args.invocation_env().var_os(name))
-                .as_deref(),
-        )
-        && let Err(e) = store.remember_target_root_built_by(
-            &target_dir,
-            workspace_root,
-            crate::cache_key::rustc_version_text_for(&args.rustc, args.invocation_env()).as_deref(),
-        )
+        && let Err(e) = remember_owned_target_root(&store, args, &target_dir, &args.rustc)
     {
         tracing::warn!(
             "failed to register target root {}: {}",
@@ -6106,6 +6096,45 @@ fn registry_package(env: &crate::invocation::InvocationEnv) -> Option<String> {
     let name = env.var("CARGO_PKG_NAME").ok()?;
     let version = env.var("CARGO_PKG_VERSION").ok()?;
     Some(format!("{name}@{version}"))
+}
+
+/// Record `target` for `kache clean --tracked` when the unit's workspace owns it.
+fn remember_owned_target_root(
+    store: &Store,
+    args: &RustcArgs,
+    target: &Path,
+    rustc: &Path,
+) -> Result<()> {
+    let Some(workspace) = args.path_normalization_root() else {
+        return Ok(());
+    };
+    let cargo_home =
+        crate::build_script_inputs::cargo_home(&|name| args.invocation_env().var_os(name));
+    if !owns_its_target(workspace, cargo_home.as_deref()) {
+        return Ok(());
+    }
+    store.remember_target_root_built_by(
+        target,
+        workspace,
+        crate::cache_key::rustc_version_text_for(rustc, args.invocation_env()).as_deref(),
+    )
+}
+
+/// Record the target of a primary unit a `RUSTC_WORKSPACE_WRAPPER` chain compiled uncached.
+pub(crate) fn remember_workspace_wrapper_target_root(config: &Config, args: &RustcArgs) {
+    if !args.is_primary {
+        return;
+    }
+    let Some(target) = args.target_dir() else {
+        return;
+    };
+    let routed = config.routed_for_path_for(&volume_route_path_rustc(args), args.invocation_env());
+    let rustc = args.inner_rustc.as_deref().unwrap_or(&args.rustc);
+    if let Err(e) = Store::open(&routed)
+        .and_then(|store| remember_owned_target_root(&store, args, &target, rustc))
+    {
+        tracing::warn!("failed to register target root {}: {}", target.display(), e);
+    }
 }
 
 fn owns_its_target(workspace_root: &Path, cargo_home: Option<&Path>) -> bool {
@@ -8997,19 +9026,7 @@ fn automatic_worktree_donors(config: &Config, args: &RustcArgs) -> Vec<PathBuf> 
     let Ok(store) = Store::open(&routed) else {
         return Vec::new();
     };
-    if let Some(workspace) = args.path_normalization_root()
-        && owns_its_target(
-            workspace,
-            crate::build_script_inputs::cargo_home(&|name| args.invocation_env().var_os(name))
-                .as_deref(),
-        )
-    {
-        let _ = store.remember_target_root_built_by(
-            &target,
-            workspace,
-            crate::cache_key::rustc_version_text_for(&args.rustc, args.invocation_env()).as_deref(),
-        );
-    }
+    let _ = remember_owned_target_root(&store, args, &target, &args.rustc);
     let Ok(targets) = store.tracked_target_roots(0) else {
         return Vec::new();
     };
